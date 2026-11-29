@@ -22,7 +22,7 @@ import androidx.webkit.WebViewFeature
 class MainActivity : Activity() {
 
     // Change this to the website you want to open
-    private val home = "https://www.google.com"
+    private val home = "https://siswa.pijarsekolah.id/sman11tangerangselatan/login"
 
     private lateinit var root: FrameLayout
     private lateinit var web: WebView
