@@ -2,39 +2,87 @@ package com.example.fullbrowser
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 
 class MainActivity : Activity() {
 
+    // Change this to the website you want to open
     private val home = "https://www.google.com"
 
     private lateinit var root: FrameLayout
     private lateinit var web: WebView
-    private lateinit var bar: LinearLayout
-    private lateinit var urlField: EditText
-    private lateinit var showBtn: TextView
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
+
+    private val spoofJs = """
+(function () {
+  if (window.__spoofed) return;
+  window.__spoofed = true;
+
+  var types = ['visibilitychange','webkitvisibilitychange','mozvisibilitychange',
+    'msvisibilitychange','pagehide','mouseleave','mouseenter','focusin','focusout','blur'];
+
+  function isRoot(t) {
+    return t === window || t === document ||
+           t === document.documentElement || t === document.body;
+  }
+
+  // 1. Stop these events before any page script sees them
+  types.forEach(function (type) {
+    window.addEventListener(type, function (e) {
+      if (isRoot(e.target)) e.stopImmediatePropagation();
+    }, true);
+  });
+
+  // 2. Ignore listeners registered for these events on window/document/html/body
+  var nativeAdd = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (types.indexOf(type) !== -1 && isRoot(this)) return;
+    return nativeAdd.call(this, type, fn, opts);
+  };
+
+  // 3. Ignore on* handler properties
+  ['onblur','onpagehide','onvisibilitychange','onmouseleave','onmouseenter',
+   'onfocusin','onfocusout'].forEach(function (p) {
+    [window, document].forEach(function (o) {
+      try {
+        Object.defineProperty(o, p, {
+          get: function () { return null; },
+          set: function () {},
+          configurable: true
+        });
+      } catch (e) {}
+    });
+  });
+
+  // 4. Always report visible + focused
+  function def(o, p, v) {
+    try { Object.defineProperty(o, p, { get: function () { return v; }, configurable: true }); }
+    catch (e) {}
+  }
+  def(document, 'hidden', false);
+  def(document, 'webkitHidden', false);
+  def(document, 'mozHidden', false);
+  def(document, 'visibilityState', 'visible');
+  def(document, 'webkitVisibilityState', 'visible');
+  document.hasFocus = function () { return true; };
+})();
+"""
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,7 +98,6 @@ class MainActivity : Activity() {
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        // --- WebView ---
         web = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -67,8 +114,9 @@ class MainActivity : Activity() {
                     view: WebView, request: WebResourceRequest
                 ): Boolean = false
 
-                override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                    if (!urlField.hasFocus()) urlField.setText(url ?: "")
+                // Fallback if document-start scripts are not supported
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    view.evaluateJavascript(spoofJs, null)
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -76,8 +124,6 @@ class MainActivity : Activity() {
                     customView = view
                     customCallback = callback
                     web.visibility = View.GONE
-                    bar.visibility = View.GONE
-                    showBtn.visibility = View.GONE
                     root.addView(view, FrameLayout.LayoutParams(-1, -1))
                 }
 
@@ -87,94 +133,21 @@ class MainActivity : Activity() {
                     customCallback?.onCustomViewHidden()
                     customCallback = null
                     web.visibility = View.VISIBLE
-                    bar.visibility = View.VISIBLE
                 }
             }
         }
+
+        // Inject the spoofer before any page script runs
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(web, spoofJs, setOf("*"))
+        }
+
         root.addView(web, FrameLayout.LayoutParams(-1, -1))
-
-        // --- Address bar (overlay, can be hidden) ---
-        bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#E6202124"))
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-        }
-        bar.addView(barButton("◀") { if (web.canGoBack()) web.goBack() })
-        bar.addView(barButton("▶") { if (web.canGoForward()) web.goForward() })
-        bar.addView(barButton("⟳") { web.reload() })
-
-        urlField = EditText(this).apply {
-            setSingleLine()
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.LTGRAY)
-            hint = "Search or enter address"
-            textSize = 14f
-            imeOptions = EditorInfo.IME_ACTION_GO
-            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
-            setOnEditorActionListener { _, actionId, event ->
-                if (actionId == EditorInfo.IME_ACTION_GO ||
-                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-                ) {
-                    load(text.toString())
-                    clearFocus()
-                    (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-                        .hideSoftInputFromWindow(windowToken, 0)
-                    true
-                } else false
-            }
-            setOnFocusChangeListener { _, focused -> if (focused) selectAll() }
-        }
-        bar.addView(urlField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        bar.addView(barButton("✕") { setBarVisible(false) })
-
-        root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-
-        // --- Small button to bring the bar back ---
-        showBtn = TextView(this).apply {
-            text = "☰"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#80000000"))
-            visibility = View.GONE
-            setOnClickListener { setBarVisible(true) }
-        }
-        root.addView(showBtn, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(8); rightMargin = dp(8)
-        })
-
         setContentView(root)
-
-        // Keep bar below display cutouts / when system bars are shown transiently
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val top = if (Build.VERSION.SDK_INT >= 30)
-                insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()).top
-            else @Suppress("DEPRECATION") insets.systemWindowInsetTop
-            bar.setPadding(dp(4), top + dp(4), dp(4), dp(4))
-            insets
-        }
 
         hideSystemBars()
 
-        val startUrl = intent?.data?.toString() ?: home
-        load(startUrl)
-    }
-
-    private fun load(input: String) {
-        val t = input.trim()
-        if (t.isEmpty()) return
-        val target = when {
-            t.startsWith("http://") || t.startsWith("https://") -> t
-            !t.contains(" ") && t.contains(".") -> "https://$t"
-            else -> "https://www.google.com/search?q=" + java.net.URLEncoder.encode(t, "UTF-8")
-        }
-        web.loadUrl(target)
-    }
-
-    private fun setBarVisible(visible: Boolean) {
-        bar.visibility = if (visible) View.VISIBLE else View.GONE
-        showBtn.visibility = if (visible) View.GONE else View.VISIBLE
+        web.loadUrl(intent?.data?.toString() ?: home)
     }
 
     private fun hideSystemBars() {
@@ -220,16 +193,4 @@ class MainActivity : Activity() {
         web.destroy()
         super.onDestroy()
     }
-
-    private fun barButton(label: String, onClick: () -> Unit) = TextView(this).apply {
-        text = label
-        textSize = 18f
-        setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        minWidth = dp(40)
-        minHeight = dp(40)
-        setOnClickListener { onClick() }
-    }
-
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 }
